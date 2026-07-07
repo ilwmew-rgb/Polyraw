@@ -1,0 +1,15 @@
+._*
+.DS_Store
+
+# Xcode local state
+*.xcuserstate
+xcuserdata/
+
+# Build products
+Builds/MacOSX/build/
+DerivedData/
+
+# Local audio plugin binaries
+*.component
+*.vst3
+*.a
