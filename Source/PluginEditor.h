@@ -42,21 +42,22 @@ private:
     };
 
     // OSC 1
-    Knob osc1Semi, osc1Shape, osc1PW;
+    Knob osc1Semi, osc1Fine, osc1Shape;
+    Choice osc1Wave;
     Toggle sync;
 
     // OSC 2
-    Knob osc2Semi, osc2Fine, osc2Shape, osc2PW;
-    Toggle osc2LF, osc2KB;
+    Knob osc2Semi, osc2Fine, osc2Shape;
+    Choice osc2Wave;
 
     // MIXER
-    Knob mix1, mix2, mixSub, mixNoise;
+    Knob oscMix, mixSub, mixNoise;
     Choice subShape;
     Choice sawTone;
 
     // FILTER + core
-    Choice filterType, driveMode;
-    Knob filterDrive, cutoff, resonance, fEnvAmt;
+    Choice filterType, driveMode, hpFilterType;
+    Knob filterDrive, hpCutoff, hpResonance, hpEnvAmt, cutoff, resonance, fEnvAmt;
 
     // ENVS
     Knob fAtk, fDec, fSus, fRel;
@@ -81,6 +82,7 @@ private:
 
     // GLOBAL
     Knob slop, panSpread, volume;
+    Toggle panWide;
     Choice slopMode;
 
     // attachments

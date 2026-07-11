@@ -1,6 +1,53 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+namespace
+{
+    float splitLogMap (float lo, float mid, float hi, float normalised)
+    {
+        const float n = juce::jlimit (0.0f, 1.0f, normalised);
+        const float safeLo = juce::jmax (0.0001f, lo);
+        const float safeMid = juce::jlimit (safeLo + 0.0001f, hi - 0.0001f, mid);
+        const float safeHi = juce::jmax (safeMid + 0.0001f, hi);
+
+        if (n <= 0.5f)
+            return safeLo * std::pow (safeMid / safeLo, n * 2.0f);
+
+        return safeMid * std::pow (safeHi / safeMid, (n - 0.5f) * 2.0f);
+    }
+
+    float splitLogUnmap (float lo, float mid, float hi, float value)
+    {
+        const float safeLo = juce::jmax (0.0001f, lo);
+        const float safeMid = juce::jlimit (safeLo + 0.0001f, hi - 0.0001f, mid);
+        const float safeHi = juce::jmax (safeMid + 0.0001f, hi);
+        const float v = juce::jlimit (safeLo, safeHi, value);
+
+        if (v <= safeMid)
+            return 0.5f * std::log (v / safeLo) / std::log (safeMid / safeLo);
+
+        return 0.5f + 0.5f * std::log (v / safeMid) / std::log (safeHi / safeMid);
+    }
+
+    juce::NormalisableRange<float> makeSplitLogFrequencyRange (float lo, float mid, float hi)
+    {
+        return { lo, hi,
+            [mid] (float start, float end, float normalised)
+            {
+                return splitLogMap (start, mid, end, normalised);
+            },
+            [mid] (float start, float end, float value)
+            {
+                return splitLogUnmap (start, mid, end, value);
+            },
+            [] (float start, float end, float value)
+            {
+                return juce::jlimit (start, end, value);
+            }
+        };
+    }
+}
+
 //==================== Voice ====================
 Prophet06LiteAudioProcessor::Voice::Voice()
 {
@@ -21,6 +68,12 @@ Prophet06LiteAudioProcessor::Voice::Voice()
     voiceCardTone = rng.nextFloat() * 2.0f - 1.0f;
     voiceCardAnalogSkew = rng.nextFloat() * 2.0f - 1.0f;
     voiceCardAnalogWarmth = rng.nextFloat() * 2.0f - 1.0f;
+
+    osc1FreeRunPhaseOffset = rng.nextFloat();
+    osc2FreeRunPhaseOffset = rng.nextFloat();
+    subFreeRunPhaseOffset = rng.nextFloat();
+    osc1FreeRunRateTrim = 1.0f + (rng.nextFloat() * 2.0f - 1.0f) * 0.000035f;
+    osc2FreeRunRateTrim = 1.0f + (rng.nextFloat() * 2.0f - 1.0f) * 0.000040f;
 }
 
 bool Prophet06LiteAudioProcessor::Voice::canPlaySound (juce::SynthesiserSound* s)
@@ -36,14 +89,24 @@ void Prophet06LiteAudioProcessor::Voice::setSampleRate (double sr)
     osc2.setSampleRate (sr);
 
     // ZDF filter runs at 2x internally
+    filterHPF.setSampleRate (sr * 2.0);
+    filterHPF_R.setSampleRate (sr * 2.0);
+    filterZDFHPF.setSampleRate (sr);
+    filterZDFHPF_R.setSampleRate (sr);
     filterZDF.setSampleRate (sr * 2.0);
+    filterZDF_R.setSampleRate (sr * 2.0);
     filterZDF.setFeedbackHpHz (90.0f);
+    filterZDF_R.setFeedbackHpHz (90.0f);
     filterP06.setSampleRate (sr * 2.0);
+    filterP06_R.setSampleRate (sr * 2.0);
     filterP06.setFeedbackDcHz (14.0f);
+    filterP06_R.setFeedbackDcHz (14.0f);
 
     // SVF filters at 2x sample rate for oversampling
     svf1.setSampleRate (sr * 2.0);
     svf2.setSampleRate (sr * 2.0);
+    svf1_R.setSampleRate (sr * 2.0);
+    svf2_R.setSampleRate (sr * 2.0);
 
     filterEnv.setSampleRate (sr);
     ampEnv.setSampleRate (sr);
@@ -52,7 +115,14 @@ void Prophet06LiteAudioProcessor::Voice::setSampleRate (double sr)
     driftSlew = 1.0f - std::exp (-1.0f / (float) (sampleRate * 0.05)); // ~50ms
 
     cutoffSmoothHz = 1200.0f;
+    hpCutoffSmoothHz = 18.0f;
     driveBodyCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 95.0f / (float) sampleRate);
+    mixerGlueCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 105.0f / (float) sampleRate);
+    noiseFastCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 12000.0f / (float) sampleRate);
+    noiseBodyCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 1700.0f / (float) sampleRate);
+    noiseDcCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 24.0f / (float) sampleRate);
+    noiseGlueCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 180.0f / (float) sampleRate);
+    singleSpreadCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 820.0f / (float) sampleRate);
     outputBodyCoeff = 1.0f - std::exp (-2.0f * (float) juce::MathConstants<double>::pi * 170.0f / (float) sampleRate);
     noteOnFadeInc = 1.0f / juce::jmax (1.0f, (float) sampleRate * 0.0022f);
     voiceCarryFadeDec = 1.0f / juce::jmax (1.0f, (float) sampleRate * 0.0035f);
@@ -62,9 +132,12 @@ void Prophet06LiteAudioProcessor::Voice::setSampleRate (double sr)
 }
 
 void Prophet06LiteAudioProcessor::Voice::setParams (
-    float o1Semi, float o1Shape, float o1PW, bool oSync,
-    float o2Semi, float o2Fine, float o2Shape_, float o2PW_, bool o2LF, bool o2KB,
-    float m1, float m2, float mSub, float mNoise,
+    float o1Semi, float o1Fine, OscWave o1Wave, float o1Shape, bool oSync,
+    float o2Semi, float o2Fine, OscWave o2Wave_, float o2Shape_,
+    float oscMix_, float mSub, float mNoise,
+    float panSpread,
+    bool panWideOn,
+    float hpCutoffHz, float hpRes01, float hpEnvAmt, HPFType hpfType,
     float cutoffHz, float res01, float fEnvAmt01,
     const juce::ADSR::Parameters& fAdsr,
     const juce::ADSR::Parameters& aAdsr,
@@ -94,24 +167,27 @@ void Prophet06LiteAudioProcessor::Voice::setParams (
 )
 {
     osc1Semi = o1Semi;
+    osc1FineCents = o1Fine;
+    osc1Wave = o1Wave;
     osc1Shape = o1Shape;
-    osc1PW = o1PW;
     oscSync = oSync;
 
     osc2Semi = o2Semi;
     osc2FineCents = o2Fine;
+    osc2Wave = o2Wave_;
     osc2Shape = o2Shape_;
-    osc2PW = o2PW_;
-    osc2LowFreq = o2LF;
-    osc2Keyboard = o2KB;
 
-    mixOsc1 = m1;
-    mixOsc2 = m2;
+    oscMix = clampf (oscMix_, 0.0f, 1.0f);
     mixSub  = mSub;
     mixNoise = mNoise;
+    panSpread01 = clampf (panSpread, 0.0f, 1.0f);
+    panWideEnabled = panWideOn;
     subShape = subShape_;
     sawTone = sawTone_;
 
+    hpCutoffBaseHz = hpCutoffHz;
+    hpResonance01  = hpRes01;
+    hpEnvAmt01     = hpEnvAmt;
     cutoffBaseHz   = cutoffHz;
     resonance01    = res01;
     filterEnvAmt01 = fEnvAmt01;
@@ -138,8 +214,12 @@ void Prophet06LiteAudioProcessor::Voice::setParams (
         driveBodyState = 0.0f;
     }
     if (! bodyEnabled)
+    {
         outputBodyState = 0.0f;
+        outputBodyStateR = 0.0f;
+    }
 
+    currentHPFType = hpfType;
     currentFilterType = filterType;
 
     // Pitch bend & LFO
@@ -162,47 +242,59 @@ void Prophet06LiteAudioProcessor::Voice::setParams (
     // Set resonance for ZDF filter
     const float cardDepth = voiceCardEnabled ? voiceCardAmount : 0.0f;
     const float effectiveResonance = clampf (resonance01 + voiceCardResOffset * cardDepth, 0.0f, 1.0f);
+    filterHPF.setResonance01 (hpResonance01);
+    filterHPF_R.setResonance01 (hpResonance01);
+    filterZDFHPF.setResonance01 (hpResonance01);
+    filterZDFHPF_R.setResonance01 (hpResonance01);
     filterZDF.setResonance01 (effectiveResonance);
+    filterZDF_R.setResonance01 (effectiveResonance);
     filterP06.setResonance01 (effectiveResonance);
+    filterP06_R.setResonance01 (effectiveResonance);
 
     // Set resonance for SVF filters
     svf1.setResonance01 (effectiveResonance);
     svf2.setResonance01 (effectiveResonance * 0.5f);
+    svf1_R.setResonance01 (effectiveResonance);
+    svf2_R.setResonance01 (effectiveResonance * 0.5f);
 
+    osc1.setWave (osc1Wave);
     osc1.setShape (osc1Shape);
-    osc1.setPulseWidth (osc1PW);
+    osc1.setPulseWidth (0.5f);
     osc1.setSawTone (sawTone);
 
+    osc2.setWave (osc2Wave);
     osc2.setShape (osc2Shape);
-    osc2.setPulseWidth (osc2PW);
+    osc2.setPulseWidth (0.5f);
     osc2.setSawTone (sawTone);
 }
 
 void Prophet06LiteAudioProcessor::Voice::updateDriftTarget()
 {
-    const float maxDrift = 7.0f * slop01;
-    driftTargetCents = (rng.nextFloat() * 2.0f - 1.0f) * maxDrift;
+    driftTargetCents = rng.nextFloat() * 2.0f - 1.0f;
 }
 
 void Prophet06LiteAudioProcessor::Voice::updateAnalogDriftTargets()
 {
-    const float depth = slop01;
-    const float modeScale = [&]()
-    {
-        switch (slopMode)
-        {
-            case SlopMode::Classic: return 1.0f;
-            case SlopMode::Prophet: return 2.4f;
-            case SlopMode::Rev2:    return 1.35f;
-            case SlopMode::Vintage: return 1.84f;
-        }
+    osc1DriftTargetCents = rng.nextFloat() * 2.0f - 1.0f;
+    osc2DriftTargetCents = rng.nextFloat() * 2.0f - 1.0f;
+}
 
-        return 1.0f;
-    }();
+float Prophet06LiteAudioProcessor::Voice::processAnalogNoise (float rawNoise, float oscBus, float noiseLevel)
+{
+    noiseFastState += (rawNoise - noiseFastState) * noiseFastCoeff;
+    noiseBodyState += (rawNoise - noiseBodyState) * noiseBodyCoeff;
 
-    const float maxDrift = 10.0f * depth * modeScale;
-    osc1DriftTargetCents = (rng.nextFloat() * 2.0f - 1.0f) * maxDrift;
-    osc2DriftTargetCents = (rng.nextFloat() * 2.0f - 1.0f) * maxDrift;
+    float colored = noiseFastState * 0.72f + noiseBodyState * 0.38f;
+    noiseDcState += (colored - noiseDcState) * noiseDcCoeff;
+    colored -= noiseDcState;
+
+    noiseGlueState += (oscBus - noiseGlueState) * noiseGlueCoeff;
+    const float busEnergy = clampf (std::abs (noiseGlueState) * 1.8f, 0.0f, 1.0f);
+    colored = colored * (0.86f + 0.12f * busEnergy)
+            + noiseGlueState * (0.010f + 0.008f * busEnergy);
+
+    const float drive = 1.08f + 0.22f * clampf (noiseLevel, 0.0f, 1.0f);
+    return std::tanh (colored * drive) / std::tanh (drive);
 }
 
 void Prophet06LiteAudioProcessor::Voice::startNote (int midiNoteNumber, float velocity, juce::SynthesiserSound*, int)
@@ -219,14 +311,22 @@ void Prophet06LiteAudioProcessor::Voice::startNote (int midiNoteNumber, float ve
     velocity01 = clampf (velocity, 0.0f, 1.0f);
 
     pan = getNextPan ? getNextPan() : 0.0f;
+    smoothedPanSpread = panSpread01;
 
-    baseDetuneCents = (rng.nextFloat() * 2.0f - 1.0f) * (10.0f * slop01);
-    osc1VoiceCents = (rng.nextFloat() * 2.0f - 1.0f) * (5.0f + 9.0f * slop01);
-    osc2VoiceCents = (rng.nextFloat() * 2.0f - 1.0f) * (6.0f + 12.0f * slop01);
+    baseDetuneCents = rng.nextFloat() * 2.0f - 1.0f;
+    osc1VoiceCents = rng.nextFloat() * 2.0f - 1.0f;
+    osc2VoiceCents = rng.nextFloat() * 2.0f - 1.0f;
 
-    osc1.reset (rng.nextFloat());
-    osc2.reset (rng.nextFloat());
-    subPhase = osc1.phase * 0.5f;
+    const float osc1StartHz = noteHz
+        * std::pow (2.0f, osc1Semi / 12.0f)
+        * centsToRatio (osc1FineCents);
+    const float osc2StartHz = noteHz
+        * std::pow (2.0f, osc2Semi / 12.0f)
+        * centsToRatio (osc2FineCents);
+
+    osc1.reset (getFreeRunPhase (osc1StartHz, osc1FreeRunPhaseOffset, osc1FreeRunRateTrim));
+    osc2.reset (getFreeRunPhase (osc2StartHz, osc2FreeRunPhaseOffset, osc2FreeRunRateTrim));
+    subPhase = getFreeRunPhase (osc1StartHz * 0.5f, subFreeRunPhaseOffset, osc1FreeRunRateTrim);
 
     const float cardOscAmount = (voiceCardEnabled ? voiceCardAmount : 0.0f) * 0.28f;
     osc1.setAnalogCharacter (0.32f + 0.20f * slop01 + cardOscAmount,
@@ -251,13 +351,29 @@ void Prophet06LiteAudioProcessor::Voice::startNote (int midiNoteNumber, float ve
     updateDriftTarget();
     updateAnalogDriftTargets();
 
-    // Reset both filters
+    // Reset filters
+    filterHPF.reset();
+    filterHPF_R.reset();
+    filterZDFHPF.reset();
+    filterZDFHPF_R.reset();
     filterZDF.reset();
+    filterZDF_R.reset();
     filterP06.reset();
+    filterP06_R.reset();
     svf1.reset();
     svf2.reset();
+    svf1_R.reset();
+    svf2_R.reset();
     driveBodyState = 0.0f;
+    mixerGlueState = 0.0f;
+    mixerGlueStateR = 0.0f;
+    singleSpreadState = 0.0f;
+    noiseFastState = 0.0f;
+    noiseBodyState = 0.0f;
+    noiseDcState = 0.0f;
+    noiseGlueState = 0.0f;
     outputBodyState = 0.0f;
+    outputBodyStateR = 0.0f;
     noteOnFade = 0.0f;
 
     filterEnv.reset();
@@ -291,9 +407,6 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
 
     auto* outL = outputBuffer.getWritePointer (0, startSample);
     auto* outR = outputBuffer.getNumChannels() > 1 ? outputBuffer.getWritePointer (1, startSample) : nullptr;
-
-    float gL = 1.0f, gR = 1.0f;
-    panGains (pan, gL, gR);
 
     const int driftUpdateIntervalSamples = (int) juce::jlimit (1200.0, 12000.0,
         (double) (sampleRate * lerpf (0.25f, 0.08f, slop01)));
@@ -339,8 +452,13 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
         const float wobbleB = std::sin (twoPi * slopPhaseB);
         const float wobbleC = std::sin (twoPi * slopPhaseC);
 
-        float osc1SlopCents = baseDetuneCents + driftCents;
-        float osc2SlopCents = baseDetuneCents + driftCents;
+        const float slopLive = clampf (slop01, 0.0f, 1.0f);
+        const float slopStatic = std::pow (slopLive, 0.62f);
+        const float slopDrift = std::pow (slopLive, 0.82f);
+        const float commonWander = (baseDetuneCents * 0.80f + driftCents * 0.65f) * slopDrift;
+
+        float osc1SlopCents = commonWander;
+        float osc2SlopCents = commonWander;
         float slopShapeMod = 0.0f;
         float slopPW1Mod = 0.0f;
         float slopPW2Mod = 0.0f;
@@ -348,45 +466,88 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
         float slopNoiseExtra = 0.0f;
         float slopDrive = lerpf (1.10f, 2.60f, slop01 * 0.7f);
         float slopDriveTrim = 1.0f;
-        float stereoWobble = 0.0f;
 
         switch (slopMode)
         {
             case SlopMode::Classic:
+                osc1SlopCents += osc1VoiceCents * (4.5f * slopStatic)
+                                + osc1DriftCents * (2.3f * slopDrift)
+                                + wobbleA * (1.1f * slopDrift);
+                osc2SlopCents += osc2VoiceCents * (5.5f * slopStatic)
+                                + osc2DriftCents * (2.7f * slopDrift)
+                                - wobbleB * (1.3f * slopDrift);
+                slopDrive = lerpf (1.00f, 1.10f, slopLive);
+                slopDriveTrim = lerpf (1.0f, 0.985f, slopLive);
                 break;
 
             case SlopMode::Prophet:
-                osc1SlopCents = osc1VoiceCents * 0.65f + osc1DriftCents * 1.25f + wobbleA * (3.5f * slop01);
-                osc2SlopCents = osc2VoiceCents * 0.90f + osc2DriftCents * 1.35f - wobbleB * (4.0f * slop01);
-                slopShapeMod = (wobbleC * 0.035f + wobbleA * 0.014f) * slop01;
-                slopPW1Mod = wobbleB * 0.035f * slop01;
-                slopPW2Mod = -wobbleA * 0.045f * slop01;
-                slopCutoffSemi = wobbleC * 2.6f * slop01;
-                slopDrive = lerpf (1.08f, 1.95f, slop01);
-                slopDriveTrim = lerpf (1.0f, 0.84f, slop01);
+                osc1SlopCents += osc1VoiceCents * (14.0f * slopStatic)
+                                + osc1DriftCents * (6.5f * slopDrift)
+                                + wobbleA * (3.0f * slopDrift);
+                osc2SlopCents += osc2VoiceCents * (18.0f * slopStatic)
+                                + osc2DriftCents * (7.5f * slopDrift)
+                                - wobbleB * (3.8f * slopDrift);
+                slopShapeMod = (wobbleC * 0.010f + wobbleA * 0.004f) * slopLive;
+                slopPW1Mod = wobbleB * 0.010f * slopLive;
+                slopPW2Mod = -wobbleA * 0.012f * slopLive;
+                slopCutoffSemi = wobbleC * 1.2f * slopDrift;
+                slopDrive = lerpf (1.02f, 1.24f, slopLive);
+                slopDriveTrim = lerpf (1.0f, 0.965f, slopLive);
                 break;
 
             case SlopMode::Rev2:
-                osc1SlopCents = osc1VoiceCents * 0.45f + osc1DriftCents * 0.90f + wobbleA * (0.9f * slop01);
-                osc2SlopCents = osc2VoiceCents * 0.70f + osc2DriftCents * 1.10f + wobbleB * (1.6f * slop01);
-                slopShapeMod = wobbleA * 0.020f * slop01;
-                slopPW2Mod = wobbleC * 0.032f * slop01;
-                slopCutoffSemi = (osc1VoiceCents - osc2VoiceCents) * 0.055f * slop01 + wobbleC * 1.0f * slop01;
-                slopDrive = lerpf (1.04f, 1.62f, slop01);
-                slopDriveTrim = lerpf (1.0f, 0.90f, slop01);
+                osc1SlopCents += osc1VoiceCents * (26.0f * slopStatic)
+                                + osc1DriftCents * (9.5f * slopDrift)
+                                + wobbleA * (4.5f * slopDrift);
+                osc2SlopCents += osc2VoiceCents * (34.0f * slopStatic)
+                                + osc2DriftCents * (12.0f * slopDrift)
+                                + wobbleB * (5.8f * slopDrift);
+                slopShapeMod = wobbleA * 0.0025f * slopLive;
+                slopPW2Mod = wobbleC * 0.004f * slopLive;
+                slopCutoffSemi = (osc1VoiceCents - osc2VoiceCents) * 0.40f * slopStatic + wobbleC * 0.38f * slopDrift;
+                slopDrive = lerpf (1.00f, 1.12f, slopLive);
+                slopDriveTrim = lerpf (1.0f, 0.985f, slopLive);
                 break;
 
             case SlopMode::Vintage:
-                osc1SlopCents = osc1VoiceCents * 0.70f + osc1DriftCents * 1.15f + wobbleC * (2.8f * slop01);
-                osc2SlopCents = osc2VoiceCents * 0.90f + osc2DriftCents * 1.35f - wobbleA * (3.2f * slop01);
-                slopShapeMod = (wobbleA * 0.035f + wobbleB * 0.020f) * slop01;
-                slopPW1Mod = wobbleB * 0.045f * slop01;
-                slopPW2Mod = -wobbleC * 0.052f * slop01;
-                slopCutoffSemi = (wobbleA + wobbleC * 0.5f) * 2.8f * slop01;
-                slopNoiseExtra = 0.018f * slop01;
-                slopDrive = lerpf (1.12f, 2.05f, slop01);
-                slopDriveTrim = lerpf (1.0f, 0.84f, slop01);
+                osc1SlopCents += osc1VoiceCents * (38.0f * slopStatic)
+                                + osc1DriftCents * (15.0f * slopDrift)
+                                + wobbleC * (7.0f * slopDrift);
+                osc2SlopCents += osc2VoiceCents * (46.0f * slopStatic)
+                                + osc2DriftCents * (18.0f * slopDrift)
+                                - wobbleA * (8.0f * slopDrift);
+                slopShapeMod = (wobbleA * 0.012f + wobbleB * 0.008f) * slopLive;
+                slopPW1Mod = wobbleB * 0.014f * slopLive;
+                slopPW2Mod = -wobbleC * 0.016f * slopLive;
+                slopCutoffSemi = (wobbleA + wobbleC * 0.5f) * 1.4f * slopDrift;
+                slopNoiseExtra = 0.010f * slopLive;
+                slopDrive = lerpf (1.02f, 1.30f, slopLive);
+                slopDriveTrim = lerpf (1.0f, 0.955f, slopLive);
                 break;
+
+            case SlopMode::Rev2Hardware:
+            {
+                const float early = std::pow (slopLive, 0.46f);
+                const float wild = std::pow (slopLive, 2.10f);
+                const float cardRange = 38.0f * early + 46.0f * wild;
+                const float oscRange = 26.0f * early + 78.0f * wild;
+                const float slowRange = 6.5f * early + 15.0f * wild;
+                const float wobbleRange = 3.0f * early + 7.5f * wild;
+                const float cardOffset = (baseDetuneCents * 0.72f + driftCents * 0.28f) * cardRange;
+
+                osc1SlopCents += cardOffset
+                                + osc1VoiceCents * oscRange
+                                + osc1DriftCents * slowRange
+                                + wobbleA * wobbleRange;
+                osc2SlopCents += cardOffset
+                                + osc2VoiceCents * (oscRange * 1.12f)
+                                + osc2DriftCents * (slowRange * 1.18f)
+                                - wobbleB * (wobbleRange * 1.12f);
+
+                slopDrive = 1.0f;
+                slopDriveTrim = 1.0f;
+                break;
+            }
         }
 
         const float fEnv = filterEnv.getNextSample();
@@ -494,34 +655,22 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
         osc1PitchSemi += smoothedPitchBend;
         osc2PitchSemi += smoothedPitchBend;
 
-        osc1.setShape (clampf (osc1Shape + osc1ShapeMod + slopShapeMod, 0.0f, 1.0f));
-        osc2.setShape (clampf (osc2Shape + osc2ShapeMod - slopShapeMod, 0.0f, 1.0f));
-        osc1.setPulseWidth (clampf (osc1PW + slopPW1Mod, 0.01f, 0.99f));
-        osc2.setPulseWidth (clampf (osc2PW + slopPW2Mod, 0.01f, 0.99f));
+        const float osc1ShapeNow = clampf (osc1Shape + osc1ShapeMod + slopShapeMod + slopPW1Mod, 0.0f, 1.0f);
+        const float osc2ShapeNow = clampf (osc2Shape + osc2ShapeMod - slopShapeMod + slopPW2Mod, 0.0f, 1.0f);
+        osc1.setShape (osc1ShapeNow);
+        osc2.setShape (osc2ShapeNow);
+        osc1.setPulseWidth (0.5f);
+        osc2.setPulseWidth (0.5f);
 
         const float o1Hz = noteHz
             * std::pow (2.0f, osc1PitchSemi / 12.0f)
+            * centsToRatio (osc1FineCents)
             * centsToRatio (osc1SlopCents);
 
-        float o2Hz = 0.0f;
-        if (osc2Keyboard)
-        {
-            o2Hz = noteHz
-                * std::pow (2.0f, osc2PitchSemi / 12.0f)
-                * centsToRatio (osc2FineCents)
-                * centsToRatio (osc2SlopCents);
-        }
-        else
-        {
-            float base = std::pow (2.0f, osc2PitchSemi / 12.0f);
-            o2Hz = 110.0f * base * centsToRatio (osc2FineCents);
-        }
-
-        if (osc2LowFreq)
-        {
-            float t = (osc2Semi + 24.0f) / 48.0f;
-            o2Hz = lerpf (0.05f, 30.0f, clampf (t, 0.0f, 1.0f));
-        }
+        const float o2Hz = noteHz
+            * std::pow (2.0f, osc2PitchSemi / 12.0f)
+            * centsToRatio (osc2FineCents)
+            * centsToRatio (osc2SlopCents);
 
         osc1.setFrequency (o1Hz);
         osc2.setFrequency (o2Hz);
@@ -569,32 +718,69 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
 
         const float cardDepth = voiceCardEnabled ? voiceCardAmount : 0.0f;
         const float oscTilt = voiceCardOscTilt * cardDepth;
-        const float osc1Level = mixOsc1 * (1.0f + oscTilt);
-        const float osc2Level = mixOsc2 * (1.0f - oscTilt * 0.85f);
+        const float panSpreadSlew = 1.0f - std::exp (-1.0f / (float) (sampleRate * 0.006));
+        smoothedPanSpread += (panSpread01 - smoothedPanSpread) * panSpreadSlew;
+        const float panPlacementSpread = clampf (smoothedPanSpread, 0.0f, 1.0f);
+        const float liveSpread = std::sqrt (panPlacementSpread);
 
-        float x = 0.0f;
-        x += o1 * osc1Level;
-        x += o2 * osc2Level;
-        x += sub * (mixSub * 0.8f);
-        x += noise * (noiseLevel * 0.25f);
+        const float oscMixSmooth = oscMix * oscMix * (3.0f - 2.0f * oscMix);
+        const float mixAngle = oscMixSmooth * (float) juce::MathConstants<double>::halfPi;
+        const float oscCenterLift = 1.0f + 0.17f * std::sin ((float) juce::MathConstants<double>::pi * oscMixSmooth);
+        const float osc1Level = std::cos (mixAngle) * oscCenterLift * (1.0f + oscTilt);
+        const float osc2Level = std::sin (mixAngle) * oscCenterLift * (1.0f - oscTilt * 0.85f);
+
+        const float oscBus = o1 * osc1Level + o2 * osc2Level;
+        const float subBus = sub * (mixSub * 0.82f);
+        const float analogNoise = processAnalogNoise (noise, oscBus + subBus, noiseLevel);
+        const float noiseGain = noiseLevel * (0.22f + 0.035f * clampf (std::abs (oscBus + subBus), 0.0f, 1.0f));
+
+        const float centerBus = subBus + analogNoise * noiseGain;
+        const float monoPre = oscBus + centerBus;
+        const float spreadSource = oscBus;
+        singleSpreadState += (spreadSource - singleSpreadState) * singleSpreadCoeff;
+        const float singleSpreadSignal = (spreadSource - singleSpreadState) * 0.78f
+                                       + spreadSource * 0.18f;
+        const float singlePolarity = pan >= 0.0f ? 1.0f : -1.0f;
+        const float singleOscSide = panWideEnabled ? singleSpreadSignal * (0.58f * liveSpread) * singlePolarity
+                                                   : 0.0f;
+
+        float xL = monoPre * 0.7071f - singleOscSide;
+        float xR = monoPre * 0.7071f + singleOscSide;
+
+        xL = sequentialMixerStage (xL, mixerGlueState, mixerGlueCoeff);
+        xR = sequentialMixerStage (xR, mixerGlueStateR, mixerGlueCoeff);
 
         if (cardDepth > 0.0001f && voiceCardCircuit > 0.0001f)
-            x = voiceCardCircuitStage (x, voiceCardCircuitDrive * cardDepth * voiceCardCircuit, voiceCardTone);
+        {
+            xL = voiceCardCircuitStage (xL, voiceCardCircuitDrive * cardDepth * voiceCardCircuit, voiceCardTone);
+            xR = voiceCardCircuitStage (xR, voiceCardCircuitDrive * cardDepth * voiceCardCircuit, voiceCardTone);
+        }
 
         // Pre-filter drive
-        x = softSat (x * slopDrive) * slopDriveTrim;
+        xL = softSat (xL * slopDrive) * slopDriveTrim;
+        xR = softSat (xR * slopDrive) * slopDriveTrim;
         smoothedFilterDrive01 += (filterDrive01 - smoothedFilterDrive01) * modSmoothCoeff;
 
         if (smoothedFilterDrive01 > 0.00001f)
         {
-            driveBodyState += (x - driveBodyState) * driveBodyCoeff;
+            const float driveMid = (xL + xR) * 0.5f;
+            driveBodyState += (driveMid - driveBodyState) * driveBodyCoeff;
             const float driveMotion = wobbleA * 0.55f + wobbleB * 0.30f + wobbleC * 0.15f;
             if (driveMode == DriveMode::Push)
-                x = voiceCardDrivePush (x, smoothedFilterDrive01, driveBodyState);
+            {
+                xL = voiceCardDrivePush (xL, smoothedFilterDrive01, driveBodyState);
+                xR = voiceCardDrivePush (xR, smoothedFilterDrive01, driveBodyState);
+            }
             else if (driveMode == DriveMode::AnimatedPush)
-                x = voiceCardDriveAnimatedPush (x, smoothedFilterDrive01, driveBodyState, driveMotion);
+            {
+                xL = voiceCardDriveAnimatedPush (xL, smoothedFilterDrive01, driveBodyState, driveMotion);
+                xR = voiceCardDriveAnimatedPush (xR, smoothedFilterDrive01, driveBodyState, driveMotion);
+            }
             else
-                x = voiceCardDriveAnimated (x, smoothedFilterDrive01, driveBodyState, driveMotion);
+            {
+                xL = voiceCardDriveAnimated (xL, smoothedFilterDrive01, driveBodyState, driveMotion);
+                xR = voiceCardDriveAnimated (xR, smoothedFilterDrive01, driveBodyState, driveMotion);
+            }
         }
         else
         {
@@ -606,6 +792,12 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
         const float warmBiasSemi = -1.20f * cardDepth * voiceCardFilterVar * voiceCardWarmth;
         const float cardCutoff = voiceCardCutoffSemis * cutoffSpread + warmBiasSemi;
         const float cardEnvScale = lerpf (1.0f, voiceCardEnvScale, cardDepth * voiceCardEnvVar);
+        const float hpEnvSemis = hpEnvAmt01 * envModSemitonesMax * fEnv;
+        const float targetHpCutoffHz =
+            clampf (hpCutoffBaseHz * std::pow (2.0f, hpEnvSemis / 12.0f), 18.0f, 20000.0f);
+
+        hpCutoffSmoothHz += (targetHpCutoffHz - hpCutoffSmoothHz) * cutoffSlew;
+
         const float envSemis = (filterEnvAmt01 * envModSemitonesMax * cardEnvScale) * fEnv;
         const float totalCutSemis = envSemis + cutoffSemiMod + cutoffCalSemis + cardCutoff + slopCutoffSemi;
 
@@ -614,25 +806,64 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
 
         cutoffSmoothHz += (targetCutoffHz - cutoffSmoothHz) * cutoffSlew;
 
-        float y = x;
+        float yL = xL;
+        float yR = xR;
+
+        if (currentHPFType == HPFType::ZDFPeak)
+        {
+            filterZDFHPF.setCutoff (hpCutoffSmoothHz);
+            filterZDFHPF_R.setCutoff (hpCutoffSmoothHz);
+            yL = filterZDFHPF.processPeakOnly (yL);
+            yR = filterZDFHPF_R.processPeakOnly (yR);
+        }
+        else if (currentHPFType == HPFType::ZDFBloom)
+        {
+            filterZDFHPF.setCutoff (hpCutoffSmoothHz);
+            filterZDFHPF_R.setCutoff (hpCutoffSmoothHz);
+            yL = filterZDFHPF.processBloom (yL);
+            yR = filterZDFHPF_R.processBloom (yR);
+        }
+        else if (currentHPFType == HPFType::ProphetZDF)
+        {
+            filterZDFHPF.setCutoff (hpCutoffSmoothHz);
+            filterZDFHPF_R.setCutoff (hpCutoffSmoothHz);
+            yL = filterZDFHPF.process (yL);
+            yR = filterZDFHPF_R.process (yR);
+        }
+        else
+        {
+            filterHPF.setCutoff (hpCutoffSmoothHz);
+            filterHPF_R.setCutoff (hpCutoffSmoothHz);
+            yL = filterHPF.process (yL);
+            yL = filterHPF.process (yL);
+            yR = filterHPF_R.process (yR);
+            yR = filterHPF_R.process (yR);
+        }
 
         // Process through selected filter
         if (currentFilterType == FilterType::ZDF)
         {
             filterZDF.setCutoff (cutoffSmoothHz);
+            filterZDF_R.setCutoff (cutoffSmoothHz);
 
-            y = filterZDF.process (y);
-            y = filterZDF.process (y);
+            yL = filterZDF.process (yL);
+            yL = filterZDF.process (yL);
+            yR = filterZDF_R.process (yR);
+            yR = filterZDF_R.process (yR);
 
             const float chew = 1.0f + 0.15f * resonance01;
-            y = std::tanh (y * chew) / chew;
+            yL = std::tanh (yL * chew) / chew;
+            yR = std::tanh (yR * chew) / chew;
         }
         else if (currentFilterType == FilterType::Prophet6)
         {
             filterP06.setCutoff (cutoffSmoothHz);
+            filterP06_R.setCutoff (cutoffSmoothHz);
 
-            y = filterP06.process (y);
-            y = filterP06.process (y);
+            yL = filterP06.process (yL);
+            yL = filterP06.process (yL);
+            yR = filterP06_R.process (yR);
+            yR = filterP06_R.process (yR);
         }
         else // SVF
         {
@@ -640,38 +871,66 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
             {
                 svf1.setCutoff (cutoffSmoothHz);
                 svf2.setCutoff (cutoffSmoothHz);
+                svf1_R.setCutoff (cutoffSmoothHz);
+                svf2_R.setCutoff (cutoffSmoothHz);
 
-                float z = svf1.processLP (y);
-                z = svf2.processLP (z);
+                float zL = svf1.processLP (yL);
+                zL = svf2.processLP (zL);
+                float zR = svf1_R.processLP (yR);
+                zR = svf2_R.processLP (zR);
 
-                z *= svf2.getResComp();
+                zL *= svf2.getResComp();
+                zR *= svf2_R.getResComp();
 
-                y = z;
+                yL = zL;
+                yR = zR;
             }
         }
 
-        y *= aEnv * velocity01 * ampMod;
+        const float voiceAmp = aEnv * velocity01 * ampMod;
+        yL *= voiceAmp;
+        yR *= voiceAmp;
         if (cardDepth > 0.0001f)
-            y *= lerpf (1.0f, voiceCardAmpTrim, cardDepth);
+        {
+            const float trim = lerpf (1.0f, voiceCardAmpTrim, cardDepth);
+            yL *= trim;
+            yR *= trim;
+        }
 
         if (bodyEnabled)
-            y = prophetBodyStage (y, outputBodyState, outputBodyCoeff);
+        {
+            yL = prophetBodyStage (yL, outputBodyState, outputBodyCoeff);
+            yR = prophetBodyStage (yR, outputBodyStateR, outputBodyCoeff);
+        }
         else
+        {
             outputBodyState = 0.0f;
+            outputBodyStateR = 0.0f;
+        }
 
-        y *= lerpf (0.0f, 0.9f, masterGain01);
+        const float master = lerpf (0.0f, 0.9f, masterGain01);
+        yL *= master;
+        yR *= master;
 
-        const float outLGain = clampf (gL + stereoWobble, 0.0f, 1.2f);
-        const float outRGain = clampf (gR - stereoWobble, 0.0f, 1.2f);
         if (noteOnFade < 1.0f)
         {
-            y *= noteOnFade;
+            yL *= noteOnFade;
+            yR *= noteOnFade;
             noteOnFade = juce::jmin (1.0f, noteOnFade + noteOnFadeInc);
         }
 
+        const float finalPan = clampf (pan * panPlacementSpread, -0.995f, 0.995f);
+        float panL = 1.0f;
+        float panR = 1.0f;
+        panGains (finalPan, panL, panR);
+
+        const float voiceMono = (yL + yR) * 0.7071f;
+        const float postWideSide = panWideEnabled ? (yR - yL) * 0.5f * (1.0f - std::abs (finalPan))
+                                                  : 0.0f;
+
         const float stereoTilt = voiceCardStereoTilt * cardDepth;
-        float voiceOutL = y * (1.0f + stereoTilt) * outLGain;
-        float voiceOutR = y * (1.0f - stereoTilt) * outRGain;
+        float voiceOutL = (voiceMono * panL - postWideSide) * (1.0f + stereoTilt);
+        float voiceOutR = (voiceMono * panR + postWideSide) * (1.0f - stereoTilt);
 
         if (voiceCarryFade > 0.0001f)
         {
@@ -683,9 +942,15 @@ void Prophet06LiteAudioProcessor::Voice::renderNextBlock (juce::AudioBuffer<floa
         lastVoiceOutL = voiceOutL;
         lastVoiceOutR = voiceOutR;
 
-        outL[i] += voiceOutL;
         if (outR != nullptr)
+        {
+            outL[i] += voiceOutL;
             outR[i] += voiceOutR;
+        }
+        else
+        {
+            outL[i] += (voiceOutL + voiceOutR) * 0.5f;
+        }
     }
 
     if (! ampEnv.isActive())
@@ -715,8 +980,11 @@ Prophet06LiteAudioProcessor::Prophet06LiteAudioProcessor()
         auto* v = new Voice();
         v->setPanProvider ([this]()
         {
-            const float spread = apvts.getRawParameterValue ("panspread")->load();
-            return getBalancedPan (spread);
+            return getBalancedPan (1.0f);
+        });
+        v->setSamplePositionProvider ([this]()
+        {
+            return globalSampleCounter;
         });
         synth.addVoice (v);
     }
@@ -734,11 +1002,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout Prophet06LiteAudioProcessor:
     params.push_back (std::make_unique<P> ("osc1Semi",  "Osc1 Freq",
         juce::NormalisableRange<float> (-24.0f, 24.0f, 0.01f, 1.0f), 0.0f));
 
-    params.push_back (std::make_unique<P> ("osc1Shape", "Osc1 Shape",
-        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.66f));
+    params.push_back (std::make_unique<P> ("osc1Fine",  "Osc1 Fine",
+        juce::NormalisableRange<float> (-100.0f, 100.0f, 0.01f, 1.0f), 0.0f));
 
-    params.push_back (std::make_unique<P> ("osc1PW",    "Osc1 PulseWidth",
-        juce::NormalisableRange<float> (0.01f, 0.99f, 0.0001f, 1.0f), 0.50f));
+    params.push_back (std::make_unique<C> ("osc1Wave", "Osc1 Wave",
+        juce::StringArray { "Saw", "Saw + Tri", "Triangle", "Square" }, 0));
+
+    params.push_back (std::make_unique<P> ("osc1Shape", "Osc1 Shape Mod",
+        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.0f));
 
     params.push_back (std::make_unique<B> ("sync", "Sync", false));
 
@@ -749,20 +1020,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout Prophet06LiteAudioProcessor:
     params.push_back (std::make_unique<P> ("osc2Fine",  "Osc2 Fine",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 0.01f, 1.0f), 0.0f));
 
-    params.push_back (std::make_unique<P> ("osc2Shape", "Osc2 Shape",
-        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.66f));
+    params.push_back (std::make_unique<C> ("osc2Wave", "Osc2 Wave",
+        juce::StringArray { "Saw", "Saw + Tri", "Triangle", "Square" }, 0));
 
-    params.push_back (std::make_unique<P> ("osc2PW",    "Osc2 PulseWidth",
-        juce::NormalisableRange<float> (0.01f, 0.99f, 0.0001f, 1.0f), 0.50f));
-
-    params.push_back (std::make_unique<B> ("osc2LF",    "Osc2 LowFreq", false));
-    params.push_back (std::make_unique<B> ("osc2KB",    "Osc2 Keyboard", true));
+    params.push_back (std::make_unique<P> ("osc2Shape", "Osc2 Shape Mod",
+        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.0f));
 
     //================ MIXER =================
-    params.push_back (std::make_unique<P> ("mix1", "Mixer Osc1",
-        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.85f));
-    params.push_back (std::make_unique<P> ("mix2", "Mixer Osc2",
-        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.75f));
+    params.push_back (std::make_unique<P> ("oscMix", "Osc Mix",
+        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.50f));
     params.push_back (std::make_unique<P> ("mixSub", "Mixer Sub",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.05f));
 
@@ -785,8 +1051,20 @@ juce::AudioProcessorValueTreeState::ParameterLayout Prophet06LiteAudioProcessor:
     params.push_back (std::make_unique<C> ("driveMode", "Drive Mode",
         juce::StringArray { "Animated", "Push", "Anim Push" }, 0));
 
+    params.push_back (std::make_unique<C> ("hpFilterType", "HP Filter Type",
+        juce::StringArray { "Sweet SVF", "P06 ZDF", "ZDF Bloom", "ZDF Peak" }, 0));
+
+    params.push_back (std::make_unique<P> ("hpCutoff", "HP Cutoff",
+        makeSplitLogFrequencyRange (18.0f, 1000.0f, 20000.0f), 18.0f));
+
+    params.push_back (std::make_unique<P> ("hpResonance", "HP Resonance",
+        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.0f));
+
+    params.push_back (std::make_unique<P> ("hpEnvAmt", "HP Env Amount",
+        juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.0f));
+
     params.push_back (std::make_unique<P> ("cutoff", "Cutoff",
-        juce::NormalisableRange<float> (20.0f, 20000.0f, 0.001f, 0.5f), 1200.0f));
+        makeSplitLogFrequencyRange (20.0f, 2000.0f, 20000.0f), 1200.0f));
 
     params.push_back (std::make_unique<P> ("resonance", "Resonance",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.15f));
@@ -875,10 +1153,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout Prophet06LiteAudioProcessor:
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.15f));
 
     params.push_back (std::make_unique<C> ("slopMode", "Slop Mode",
-        juce::StringArray { "Classic", "P06 Soft", "Rev2 DCO", "Vintage VCO" }, 0));
+        juce::StringArray { "Classic", "P06 Soft", "Rev2 DCO", "Vintage VCO", "Rev2 Slop" }, 0));
 
     params.push_back (std::make_unique<P> ("panspread", "Pan Spread",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.0001f, 1.0f), 0.25f));
+
+    params.push_back (std::make_unique<B> ("panWide", "Pan Wide", true));
 
     params.push_back (std::make_unique<B> ("voiceCard", "Voice Card", false));
 
@@ -914,11 +1194,11 @@ float Prophet06LiteAudioProcessor::getBalancedPan (float panSpread01)
     const int flip = panFlip.fetch_add (1);
     const float sign = (flip % 2 == 0) ? -1.0f : 1.0f;
 
-    static constexpr float lanes[] = { 0.92f, 0.74f, 0.98f, 0.84f, 0.66f, 0.94f };
+    static constexpr float lanes[] = { 0.95f, 0.88f, 0.98f, 0.91f, 0.86f, 0.94f };
     const float width = std::pow (spread, 0.85f);
     const float lane = lanes[flip % (int) (sizeof (lanes) / sizeof (lanes[0]))];
-    const float jitter = (panRng.nextFloat() * 2.0f - 1.0f) * 0.055f;
-    const float mag = clampf ((lane + jitter) * width, 0.0f, 1.0f);
+    const float jitter = (panRng.nextFloat() * 2.0f - 1.0f) * 0.025f;
+    const float mag = clampf ((lane + jitter) * width, 0.82f * width, 0.995f);
     return sign * mag;
 }
 
@@ -937,6 +1217,7 @@ bool Prophet06LiteAudioProcessor::isBusesLayoutSupported (const BusesLayout& lay
 
 void Prophet06LiteAudioProcessor::prepareToPlay (double sampleRate, int)
 {
+    globalSampleCounter = 0;
     synth.setCurrentPlaybackSampleRate (sampleRate);
     globalLFO.setSampleRate (sampleRate);
 
@@ -1034,21 +1315,21 @@ void Prophet06LiteAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
 
     // OSC 1
     const float osc1Semi  = apvts.getRawParameterValue ("osc1Semi")->load();
+    const float osc1Fine  = apvts.getRawParameterValue ("osc1Fine")->load();
+    const int osc1WaveIndex = (int) apvts.getRawParameterValue ("osc1Wave")->load();
+    const auto osc1Wave = (OscWave) juce::jlimit (0, 3, osc1WaveIndex);
     const float osc1Shape = apvts.getRawParameterValue ("osc1Shape")->load();
-    const float osc1PW    = apvts.getRawParameterValue ("osc1PW")->load();
     const bool  sync      = apvts.getRawParameterValue ("sync")->load() > 0.5f;
 
     // OSC 2
     const float osc2Semi  = apvts.getRawParameterValue ("osc2Semi")->load();
     const float osc2Fine  = apvts.getRawParameterValue ("osc2Fine")->load();
+    const int osc2WaveIndex = (int) apvts.getRawParameterValue ("osc2Wave")->load();
+    const auto osc2Wave = (OscWave) juce::jlimit (0, 3, osc2WaveIndex);
     const float osc2Shape = apvts.getRawParameterValue ("osc2Shape")->load();
-    const float osc2PW    = apvts.getRawParameterValue ("osc2PW")->load();
-    const bool  osc2LF    = apvts.getRawParameterValue ("osc2LF")->load() > 0.5f;
-    const bool  osc2KB    = apvts.getRawParameterValue ("osc2KB")->load() > 0.5f;
 
     // MIXER
-    const float mix1   = apvts.getRawParameterValue ("mix1")->load();
-    const float mix2   = apvts.getRawParameterValue ("mix2")->load();
+    const float oscMix = apvts.getRawParameterValue ("oscMix")->load();
     const float mixSub = apvts.getRawParameterValue ("mixSub")->load();
     const int subShapeIndex = (int) apvts.getRawParameterValue ("subShape")->load();
     const auto subShape = (SubShape) juce::jlimit (0, 3, subShapeIndex);
@@ -1063,6 +1344,11 @@ void Prophet06LiteAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
     const int driveModeIndex = (int) apvts.getRawParameterValue ("driveMode")->load();
     const auto driveMode = (DriveMode) juce::jlimit (0, 2, driveModeIndex);
 
+    const int hpFilterTypeIndex = (int) apvts.getRawParameterValue ("hpFilterType")->load();
+    const auto hpFilterType = (HPFType) juce::jlimit (0, 3, hpFilterTypeIndex);
+    const float hpCutoffHz = apvts.getRawParameterValue ("hpCutoff")->load();
+    const float hpRes01    = apvts.getRawParameterValue ("hpResonance")->load();
+    const float hpEnvAmt01 = apvts.getRawParameterValue ("hpEnvAmt")->load();
     const float cutoffHz   = apvts.getRawParameterValue ("cutoff")->load();
     const float res01      = apvts.getRawParameterValue ("resonance")->load();
     const float fEnvAmt01  = apvts.getRawParameterValue ("fenvamt")->load();
@@ -1098,7 +1384,9 @@ void Prophet06LiteAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
     // GLOBAL
     const float slop01   = apvts.getRawParameterValue ("slop")->load();
     const int slopModeIndex = (int) apvts.getRawParameterValue ("slopMode")->load();
-    const auto slopMode = (SlopMode) juce::jlimit (0, 3, slopModeIndex);
+    const auto slopMode = (SlopMode) juce::jlimit (0, 4, slopModeIndex);
+    const float panSpread = apvts.getRawParameterValue ("panspread")->load();
+    const bool panWide = apvts.getRawParameterValue ("panWide")->load() > 0.5f;
     const float volume01 = apvts.getRawParameterValue ("volume")->load();
     const bool voiceCardOn = apvts.getRawParameterValue ("voiceCard")->load() > 0.5f;
     const bool bodyOn = apvts.getRawParameterValue ("body")->load() > 0.5f;
@@ -1110,9 +1398,11 @@ void Prophet06LiteAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
 
     for (int i = 0; i < synth.getNumVoices(); ++i)
         if (auto* v = dynamic_cast<Voice*> (synth.getVoice (i)))
-            v->setParams (osc1Semi, osc1Shape, osc1PW, sync,
-                         osc2Semi, osc2Fine, osc2Shape, osc2PW, osc2LF, osc2KB,
-                         mix1, mix2, mixSub, mixN,
+            v->setParams (osc1Semi, osc1Fine, osc1Wave, osc1Shape, sync,
+                         osc2Semi, osc2Fine, osc2Wave, osc2Shape,
+                         oscMix, mixSub, mixN,
+                         panSpread, panWide,
+                         hpCutoffHz, hpRes01, hpEnvAmt01, hpFilterType,
                          cutoffHz, res01, fEnvAmt01, fADSR, aADSR,
                          modDest, modAmt, modVel, mADSR,
                          slop01, volume01, filterDrive, driveMode, voiceCardOn, bodyOn,
@@ -1121,6 +1411,7 @@ void Prophet06LiteAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer
                          finalModWheel, modWheelDest, slopMode, subShape, sawTone, envCurve);
 
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
+    globalSampleCounter += (uint64_t) buffer.getNumSamples();
 
     // Safety clip
     for (int ch = 0; ch < buffer.getNumChannels(); ++ch)

@@ -26,21 +26,29 @@ Prophet06LiteAudioProcessorEditor::Prophet06LiteAudioProcessorEditor (Prophet06L
 
     // Bind OSCs
     bind (osc1Semi,  "osc1Semi",  "OSC1 Freq");
-    bind (osc1Shape, "osc1Shape", "OSC1 Shape");
-    bind (osc1PW,    "osc1PW",    "OSC1 PW");
+    bind (osc1Fine,  "osc1Fine",  "Fine Tune");
+    bind (osc1Wave,  "osc1Wave",  "OSC1 Wave");
+    osc1Wave.box.clear();
+    osc1Wave.box.addItem ("Sawtooth",  1);
+    osc1Wave.box.addItem ("Saw + Tri", 2);
+    osc1Wave.box.addItem ("Triangle",  3);
+    osc1Wave.box.addItem ("Square",    4);
+    bind (osc1Shape, "osc1Shape", "Shape Mod");
     bind (sync,      "sync",      "SYNC");
 
     bind (osc2Semi,  "osc2Semi",  "OSC2 Freq");
     bind (osc2Fine,  "osc2Fine",  "OSC2 Fine");
-    bind (osc2Shape, "osc2Shape", "OSC2 Shape");
-    bind (osc2PW,    "osc2PW",    "OSC2 PW");
-    bind (osc2LF,    "osc2LF",    "LOW FREQ");
-    bind (osc2KB,    "osc2KB",    "KEYBOARD");
+    bind (osc2Wave,  "osc2Wave",  "OSC2 Wave");
+    osc2Wave.box.clear();
+    osc2Wave.box.addItem ("Sawtooth",  1);
+    osc2Wave.box.addItem ("Saw + Tri", 2);
+    osc2Wave.box.addItem ("Triangle",  3);
+    osc2Wave.box.addItem ("Square",    4);
+    bind (osc2Shape, "osc2Shape", "Shape Mod");
 
     // Mixer + globals
-    bind (mix1,      "mix1",      "MIX OSC1");
-    bind (mix2,      "mix2",      "MIX OSC2");
-    bind (mixSub,    "mixSub",    "SUB");
+    bind (oscMix,    "oscMix",    "OSC Mix");
+    bind (mixSub,    "mixSub",    "Sub Oct");
     bind (subShape,  "subShape",  "Sub Shape");
     subShape.box.clear();
     subShape.box.addItem ("Sine",     1);
@@ -50,15 +58,17 @@ Prophet06LiteAudioProcessorEditor::Prophet06LiteAudioProcessorEditor (Prophet06L
 
     bind (mixNoise,  "mixNoise",  "NOISE");
 
-    bind (slop,      "slop",      "Slop");
+    bind (slop,      "slop",      "OSC Slop");
     bind (slopMode,  "slopMode",  "Slop Mode");
     slopMode.box.clear();
     slopMode.box.addItem ("Classic",     1);
     slopMode.box.addItem ("P06 Soft",    2);
     slopMode.box.addItem ("Rev2 DCO",    3);
     slopMode.box.addItem ("Vintage VCO", 4);
+    slopMode.box.addItem ("Rev2 Slop",   5);
 
     bind (panSpread, "panspread", "Pan");
+    bind (panWide,   "panWide",   "Wide");
     bind (volume,    "volume",    "Vol");
 
     // Filter type selector
@@ -68,7 +78,7 @@ Prophet06LiteAudioProcessorEditor::Prophet06LiteAudioProcessorEditor (Prophet06L
     filterType.box.addItem ("SVF", 2);
     filterType.box.addItem ("P06", 3);
 
-    bind (sawTone, "sawTone", "Saw Tone");
+    bind (sawTone, "sawTone", "Saw Color");
     sawTone.box.clear();
     sawTone.box.addItem ("Classic", 1);
     sawTone.box.addItem ("Creamy",  2);
@@ -76,15 +86,25 @@ Prophet06LiteAudioProcessorEditor::Prophet06LiteAudioProcessorEditor (Prophet06L
     sawTone.box.addItem ("Creamy 4", 4);
 
     // Filter + envs
-    bind (cutoff,    "cutoff",    "Cutoff");
-    bind (resonance, "resonance", "Res");
-    bind (fEnvAmt,   "fenvamt",   "F Env");
+    bind (hpCutoff,    "hpCutoff",    "HP Cut");
+    bind (hpResonance, "hpResonance", "HP Res");
+    bind (hpEnvAmt,    "hpEnvAmt",    "HP Env");
+    bind (cutoff,    "cutoff",    "LP Cut");
+    bind (resonance, "resonance", "LP Res");
+    bind (fEnvAmt,   "fenvamt",   "LP Env");
     bind (filterDrive, "filterDrive", "Drive");
     bind (driveMode, "driveMode", "Drive Mode");
     driveMode.box.clear();
     driveMode.box.addItem ("Animated",  1);
     driveMode.box.addItem ("Push",      2);
     driveMode.box.addItem ("Anim Push", 3);
+
+    bind (hpFilterType, "hpFilterType", "HP Type");
+    hpFilterType.box.clear();
+    hpFilterType.box.addItem ("Sweet SVF", 1);
+    hpFilterType.box.addItem ("P06 ZDF",   2);
+    hpFilterType.box.addItem ("ZDF Bloom", 3);
+    hpFilterType.box.addItem ("ZDF Peak",  4);
 
     bind (fAtk, "fAtk", "F A");
     bind (fDec, "fDec", "F D");
@@ -199,6 +219,7 @@ Prophet06LiteAudioProcessorEditor::Prophet06LiteAudioProcessorEditor (Prophet06L
     styleCombo (sawTone.box);
     styleCombo (slopMode.box);
     styleCombo (driveMode.box);
+    styleCombo (hpFilterType.box);
     styleCombo (modDest.box);
     styleCombo (lfoShape.box);
     styleCombo (lfoDest.box);
@@ -246,7 +267,7 @@ void Prophet06LiteAudioProcessorEditor::paint (juce::Graphics& g)
 
     g.setColour (juce::Colours::white.withAlpha (0.9f));
     g.setFont (18.0f);
-    g.drawText ("Prophet 06 / Rev2 | OSCs + Mixer + ZDF/SVF/P06 LPF | LFO + Wheels | Env 3",
+    g.drawText ("Prophet 06 / Rev2 | Rev2 OSCs + Mixer + HPF + ZDF/SVF/P06 LPF | LFO + Wheels | Env 3",
                 PAD, 6, getWidth() - 2 * PAD, 26, juce::Justification::centredLeft);
 
     g.setColour (juce::Colours::white.withAlpha (0.25f));
@@ -264,8 +285,8 @@ void Prophet06LiteAudioProcessorEditor::paint (juce::Graphics& g)
 
     const int halfW = (getWidth() - 3 * PAD) / 2;
 
-    section (PAD, 44,  getWidth() - 2 * PAD, 205, "Oscillators + Mixer");
-    section (PAD, 258, getWidth() - 2 * PAD, 108, "Filter");
+    section (PAD, 44,  getWidth() - 2 * PAD, 205, "Rev2 Oscillators + Mixer");
+    section (PAD, 258, getWidth() - 2 * PAD, 108, "Drive + High-Pass + Low-Pass Filter");
     section (PAD, 374, getWidth() - 2 * PAD, 148, "Envelope 3 (Mod Env)");
 
     section (PAD, 532, halfW, 132, "LFO");
@@ -283,69 +304,80 @@ void Prophet06LiteAudioProcessorEditor::resized()
         k.slider.setBounds (x, y, size, size);
     };
 
-    const int knob = 78;
-    const int gap  = 12;
+    auto placeChoice = [] (Choice& c, int x, int y, int w)
+    {
+        c.label.setBounds (x, y - 16, w, 18);
+        c.box.setBounds   (x, y + 8, w, 26);
+    };
+
+    const int knob = 66;
+    const int gap  = 10;
 
     //==================== OSC SECTION =====================
     int x = PAD + 16;
-    int y = 76;
+    int y = 78;
 
     placeKnob (osc1Semi,  x, y, knob); x += knob + gap;
+    placeKnob (osc1Fine,  x, y, knob); x += knob + gap;
+    placeChoice (osc1Wave, x, y + 4, 108); x += 120;
     placeKnob (osc1Shape, x, y, knob); x += knob + gap;
-    placeKnob (osc1PW,    x, y, knob); x += knob + gap;
 
-    sync.button.setBounds (x, y + 24, 80, 24);
-    x += 94;
+    sync.button.setBounds (x, y + 24, 72, 24);
+    x += 82;
+
+    placeKnob (mixSub,    x, y, knob); x += knob + gap;
+    placeChoice (subShape, x, y + 4, 96); x += 106;
+    placeKnob (mixNoise,  x, y, knob); x += knob + gap;
+    placeKnob (panSpread, x, y, knob); x += knob + gap;
+    panWide.button.setBounds (x, y + 22, 68, 24);
+    x += 76;
+    placeKnob (volume,    x, y, knob);
+
+    // Row 2: OSC 2 + oscillator mix and tone
+    x = PAD + 16;
+    y = 78 + knob + 28;
 
     placeKnob (osc2Semi,  x, y, knob); x += knob + gap;
     placeKnob (osc2Fine,  x, y, knob); x += knob + gap;
+    placeChoice (osc2Wave, x, y + 4, 108); x += 120;
     placeKnob (osc2Shape, x, y, knob); x += knob + gap;
-    placeKnob (osc2PW,    x, y, knob);
-
-    const int toggY = y + knob + 4;
-    osc2LF.button.setBounds (PAD + 16 + 3*(knob+gap) + 94, toggY, 105, 22);
-    osc2KB.button.setBounds (PAD + 16 + 3*(knob+gap) + 94 + 112, toggY, 120, 22);
-
-    // Row 2: Mixer + globals
-    x = PAD + 16;
-    y = 76 + knob + 28;
-
-    placeKnob (mix1,      x, y, knob); x += knob + gap;
-    placeKnob (mix2,      x, y, knob); x += knob + gap;
-    placeKnob (mixSub,    x, y, knob); x += knob + gap;
-    subShape.label.setBounds (x, y - 16, 96, 18);
-    subShape.box.setBounds   (x, y + 5, 100, 26);
-    x += 108;
-
-    placeKnob (mixNoise,  x, y, knob); x += knob + gap + 4;
+    placeKnob (oscMix,    x, y, knob); x += knob + gap;
 
     placeKnob (slop,      x, y, knob); x += knob + gap;
-    slopMode.label.setBounds (x, y - 16, 100, 18);
-    slopMode.box.setBounds   (x, y + 5, 112, 26);
+    slopMode.label.setBounds (x, y - 16, 104, 18);
+    slopMode.box.setBounds   (x, y + 8, 112, 26);
     x += 122;
 
-    placeKnob (panSpread, x, y, knob); x += knob + gap;
-    placeKnob (volume,    x, y, knob);
+    sawTone.label.setBounds (x, y - 16, 104, 18);
+    sawTone.box.setBounds   (x, y + 8, 112, 26);
 
     //==================== FILTER SECTION =====================
     x = PAD + 16;
     y = 286;
+    const int filterKnob = 56;
+    const int filterGap = 3;
 
-    filterType.label.setBounds (x, y - 2, 50, 26);
-    filterType.box.setBounds   (x + 55, y - 2, 88, 28);
+    filterType.label.setBounds (x, y - 2, 40, 26);
+    filterType.box.setBounds   (x + 44, y - 2, 76, 28);
 
-    x += 168;
-    sawTone.label.setBounds (x, y - 2, 80, 26);
-    sawTone.box.setBounds   (x + 82, y - 2, 112, 28);
+    x += 126;
+    sawTone.label.setBounds (x, y - 2, 62, 26);
+    sawTone.box.setBounds   (x + 66, y - 2, 88, 28);
 
-    x += 214;
-    placeKnob (filterDrive, x, y, knob); x += knob + gap;
-    driveMode.label.setBounds (x, y - 16, 96, 18);
-    driveMode.box.setBounds   (x, y + 5, 112, 26);
-    x += 124;
-    placeKnob (cutoff,    x, y, knob); x += knob + gap;
-    placeKnob (resonance, x, y, knob); x += knob + gap;
-    placeKnob (fEnvAmt,   x, y, knob);
+    x += 164;
+    placeKnob (filterDrive, x, y, 58); x += 64;
+    driveMode.label.setBounds (x, y - 16, 82, 18);
+    driveMode.box.setBounds   (x, y + 5, 88, 26);
+    x += 94;
+    hpFilterType.label.setBounds (x, y - 16, 68, 18);
+    hpFilterType.box.setBounds   (x, y + 5, 88, 26);
+    x += 94;
+    placeKnob (hpCutoff,    x, y, filterKnob); x += filterKnob + filterGap;
+    placeKnob (hpResonance, x, y, filterKnob); x += filterKnob + filterGap;
+    placeKnob (hpEnvAmt,    x, y, filterKnob); x += filterKnob + filterGap + 8;
+    placeKnob (cutoff,      x, y, filterKnob); x += filterKnob + filterGap;
+    placeKnob (resonance,   x, y, filterKnob); x += filterKnob + filterGap;
+    placeKnob (fEnvAmt,     x, y, filterKnob);
 
     //==================== MOD ENV SECTION =====================
     const int rowH = 26;
